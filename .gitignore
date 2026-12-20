@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+dist/
+dev-dist/
+
+# Environment variables (NEVER commit real credentials)
+.env
+.env.local
+.env.*.local
+
+# Firebase
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Test coverage
+coverage/

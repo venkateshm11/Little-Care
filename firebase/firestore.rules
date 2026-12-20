@@ -1,0 +1,906 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Little Care (Private Two-Person PWA)
+// ===============================================================
+//
+// Little Care is strictly limited to one couple and at most two users:
+//   - Bubu (owner / logger, character: 'white')
+//   - Dudu (viewer / encourager, character: 'brown')
+//
+// Collection: appConfig (singleton document ID: 'pairing')
+// Fields:
+//   - coupleId: string (required, 8..64 chars, immutable)
+//   - bubuUid: string (required, == creator UID, immutable)
+//   - duduUid: string | null (required, null until atomic Dudu pairing, then immutable)
+//   - locked: bool (required, false on create, true on Dudu pairing, then immutable)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - pairedAt: timestamp (absent on create, required == request.time on Dudu pairing)
+//   - inviteCodeUsed: string (absent on create, required 10..40 chars on Dudu pairing)
+//
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, == doc ID & request.auth.uid, immutable)
+//   - displayName: string (required, 1..40 chars)
+//   - role: 'bubu' | 'dudu' | null (required, immutable once non-null)
+//   - character: 'white' | 'brown' | null (required, paired with role, immutable once role non-null)
+//   - coupleId: string | null (required, 8..64 chars when paired, immutable once role non-null)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - updatedAt: timestamp (required, == request.time on create/update)
+//
+// Subcollection: users/{uid}/devices
+// Document ID: {deviceId} (1..128 chars)
+// Fields:
+//   - deviceId: string (required, 1..128 chars, == doc ID, immutable)
+//   - fcmToken: string (required, 1..4096 chars)
+//   - platform: 'web' | 'ios' | 'android' | 'pwa' (required)
+//   - userAgent: string | null (optional, 0..300 chars)
+//   - enabled: bool (optional)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - updatedAt: timestamp (required, == request.time on create/update)
+//
+// Collection: invitations
+// Document ID: {code} (cryptographically random single-use invite, 10..40 chars)
+// Fields:
+//   - code: string (required, == doc ID, 10..40 chars, immutable)
+//   - coupleId: string (required, 8..64 chars, immutable)
+//   - createdByUid: string (required, == Bubu UID, immutable)
+//   - status: 'active' | 'used' | 'revoked' (required; created 'active', transitions once)
+//   - expiresAt: timestamp (required, > request.time and <= +30d on create, immutable)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - usedAt: timestamp | null (required; null unless 'used', then == request.time)
+//   - usedByUid: string | null (required; null unless 'used', then == Dudu UID)
+//
+// Collection: couples
+// Document ID: {coupleId} (8..64 chars)
+// Fields:
+//   - coupleId: string (required, == doc ID, 8..64 chars, immutable)
+//   - bubuUid: string (required, == creator UID, immutable)
+//   - duduUid: string | null (required, null on create, == Dudu UID on pairing)
+//   - status: 'pending' | 'paired' (required, 'pending' -> 'paired' once)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - pairedAt: timestamp (absent on create, required == request.time on pairing)
+//
+// Subcollection: couples/{coupleId}/activities
+// Document ID: {activityId} (1..128 chars)
+// Fields:
+//   - activityId: string (required, == doc ID, immutable)
+//   - coupleId: string (required, == path coupleId, immutable)
+//   - userId: string (required, == Bubu UID, immutable)
+//   - type: 'food' | 'water' (required, immutable)
+//   - mealType: string | null (required; 1..40 chars for 'food', null for 'water')
+//   - quantityMl: number | null (required; 1..3000 for 'water', null for 'food')
+//   - description: string (required, 0..500 chars)
+//   - customMealLabel: string | null (required, 0..60 chars)
+//   - photoUrl: string | null (required, <= 2000 chars, matches '^https://.+')
+//   - photoData: string | null (required, <= 150000 chars, matches '^data:image/(jpeg|webp|png);base64,.+')
+//   - dateIST: string (required, YYYY-MM-DD)
+//   - occurredAt: string (required, 10..40 chars, ISO date/datetime string)
+//   - clientCreatedAt: string (required, 10..40 chars, immutable)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - updatedAt: timestamp (required, == request.time on create/update)
+//   - status: 'active' | 'deleted' (required; 'active' on create, soft-delete/restore on update)
+//   - isRetrospective: bool (required)
+//   - editCount: int (required; 0 on create, monotonic old..old+1 on update)
+//   - source: 'online' | 'offline_sync' (required, immutable)
+//   - lastCorrectedAt: timestamp | null (required; null on create, null/unchanged/request.time on update)
+//   - correctionNote: string | null (required; null on create, 0..300 chars on update)
+//
+// Subcollection: couples/{coupleId}/dailySummaries
+// Document ID: {dateId} (YYYY-MM-DD)
+// Fields:
+//   - dateIST: string (required, == dateId, YYYY-MM-DD)
+//   - coupleId: string (optional, == path coupleId)
+//   - foodCount: int (required, 0..1000)
+//   - waterCount: int (required, 0..1000)
+//   - waterTotalMl: number (required, 0..50000)
+//   - completedMeals: list (required, size <= 50; string items if populated)
+//   - dailyWaterGoalMl: number (optional, 250..10000)
+//   - goalMet: bool (optional)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Subcollection: couples/{coupleId}/auditLogs (append-only)
+// Document ID: {logId} (1..128 chars)
+// Fields:
+//   - logId: string (required, == doc ID)
+//   - coupleId: string (required, == path coupleId)
+//   - activityId: string (required, 1..128 chars)
+//   - actorUid: string (required, == request.auth.uid / Bubu UID)
+//   - action: 'create' | 'edit' | 'delete' | 'restore' (required)
+//   - note: string | null (required, 0..300 chars)
+//   - changes: map | null (optional, size <= 20)
+//   - createdAt: timestamp (required, == request.time)
+//
+// Subcollection: couples/{coupleId}/messages
+// Document ID: {messageId} (1..128 chars)
+// Fields:
+//   - messageId: string (required, == doc ID, immutable)
+//   - coupleId: string (required, == path coupleId, immutable)
+//   - senderUid: string (required, == request.auth.uid, immutable)
+//   - senderRole: 'bubu' | 'dudu' (required, matches sender role, immutable)
+//   - receiverUid: string (required, matches exact partner UID, immutable)
+//   - message: string (required, 1..500 chars, immutable)
+//   - kind: 'text' | 'heart' | 'preset' (required, immutable)
+//   - readAt: timestamp | null (required; null on create, == request.time on single receiver update)
+//   - clientCreatedAt: string (required, 10..40 chars, immutable)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//
+// Subcollection: couples/{coupleId}/settings
+// Document ID: 'preferences' (Bubu only) | 'duduPreferences' (Dudu only)
+// preferences fields:
+//   - defaultGlassSizeMl: number (required, 50..1500)
+//   - dailyWaterGoalMl: number (required, 250..10000)
+//   - mealSchedule: list (required, size <= 20)
+//   - waterPresetsMl: list (required, size <= 10)
+//   - theme: 'baby-pink' | 'peach-blossom' | 'lavender-cloud' (required)
+//   - remindersEnabled: bool (optional)
+//   - quietHoursStart: string | null (optional, 4..8 chars)
+//   - quietHoursEnd: string | null (optional, 4..8 chars)
+//   - updatedAt: timestamp (required, == request.time)
+// duduPreferences fields:
+//   - theme: 'baby-pink' | 'peach-blossom' | 'lavender-cloud' (optional)
+//   - notificationsEnabled: bool (optional)
+//   - nudgePresets: list (optional, size <= 10)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Generic Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidNullableString(val, minLen, maxLen) {
+      return val == null || isValidString(val, minLen, maxLen);
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidNullableString(data[field], minLen, maxLen);
+    }
+
+    function isNumberInRange(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isValidDateIST(val) {
+      return val is string && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidInviteCode(val) {
+      return val is string && val.matches('^[A-Za-z0-9_-]{10,40}$');
+    }
+
+    function isValidCoupleId(val) {
+      return val is string && val.matches('^[A-Za-z0-9_-]{8,64}$');
+    }
+
+    function isValidPhotoUrl(val) {
+      return val == null || (
+        val is string &&
+        val.size() <= 2000 &&
+        val.matches('^https://.+')
+      );
+    }
+
+    function isValidPhotoData(val) {
+      return val == null || (
+        val is string &&
+        val.size() <= 150000 &&
+        val.matches('^data:image/(jpeg|webp|png);base64,.+')
+      );
+    }
+
+    function isValidTheme(val) {
+      return val in ['baby-pink', 'peach-blossom', 'lavender-cloud'];
+    }
+
+    // ===============================================================
+    // Document Path & Pairing / Role Helpers
+    // ===============================================================
+
+    function pairingPath() {
+      return /databases/$(database)/documents/appConfig/pairing;
+    }
+
+    function couplePath(coupleId) {
+      return /databases/$(database)/documents/couples/$(coupleId);
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function invitePath(code) {
+      return /databases/$(database)/documents/invitations/$(code);
+    }
+
+    function pairingExists() {
+      return exists(pairingPath());
+    }
+
+    function pairingData() {
+      return get(pairingPath()).data;
+    }
+
+    function pairingDataAfter() {
+      return getAfter(pairingPath()).data;
+    }
+
+    function coupleData(coupleId) {
+      return get(couplePath(coupleId)).data;
+    }
+
+    function coupleDataAfter(coupleId) {
+      return getAfter(couplePath(coupleId)).data;
+    }
+
+    function userDataAfter(uid) {
+      return getAfter(userPath(uid)).data;
+    }
+
+    function isProjectBubu() {
+      return isAuthenticated() &&
+        pairingExists() &&
+        pairingData().bubuUid == request.auth.uid;
+    }
+
+    function isBubu(coupleId) {
+      return isAuthenticated() &&
+        pairingExists() &&
+        pairingData().coupleId == coupleId &&
+        pairingData().bubuUid == request.auth.uid;
+    }
+
+    function isDudu(coupleId) {
+      return isAuthenticated() &&
+        pairingExists() &&
+        pairingData().coupleId == coupleId &&
+        pairingData().locked == true &&
+        pairingData().duduUid == request.auth.uid;
+    }
+
+    function isCoupleMember(coupleId) {
+      return isBubu(coupleId) || isDudu(coupleId);
+    }
+
+    function isCouplePaired(coupleId) {
+      return pairingExists() &&
+        pairingData().coupleId == coupleId &&
+        pairingData().locked == true &&
+        pairingData().duduUid != null;
+    }
+
+    function isAnyPairedUser() {
+      return isAuthenticated() &&
+        pairingExists() &&
+        (
+          pairingData().bubuUid == request.auth.uid ||
+          (pairingData().locked == true && pairingData().duduUid == request.auth.uid)
+        );
+    }
+
+    function isPairedPartnerOf(targetUid) {
+      return isAuthenticated() &&
+        pairingExists() &&
+        pairingData().locked == true &&
+        (
+          (pairingData().bubuUid == request.auth.uid && pairingData().duduUid == targetUid) ||
+          (pairingData().duduUid == request.auth.uid && pairingData().bubuUid == targetUid)
+        );
+    }
+
+    // Verifies that the post-transaction appConfig/pairing state binds this
+    // user to their claimed role & coupleId (prevents self-assigned roles).
+    function matchesPairingAfterForRole(data) {
+      return (
+        data.role == 'bubu' &&
+        pairingDataAfter().bubuUid == request.auth.uid &&
+        pairingDataAfter().coupleId == data.coupleId
+      ) || (
+        data.role == 'dudu' &&
+        pairingDataAfter().duduUid == request.auth.uid &&
+        pairingDataAfter().coupleId == data.coupleId &&
+        pairingDataAfter().locked == true
+      );
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidPairingCreate(data) {
+      let keys = ['coupleId', 'bubuUid', 'duduUid', 'locked', 'createdAt'];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        isValidCoupleId(data.coupleId) &&
+        data.bubuUid == request.auth.uid &&
+        data.duduUid == null &&
+        data.locked == false &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidPairingUpdate(data) {
+      let keys = ['coupleId', 'bubuUid', 'duduUid', 'locked', 'createdAt', 'pairedAt', 'inviteCodeUsed'];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        data.coupleId == resource.data.coupleId &&
+        data.bubuUid == resource.data.bubuUid &&
+        data.createdAt == resource.data.createdAt &&
+        data.duduUid == request.auth.uid &&
+        data.duduUid != resource.data.bubuUid &&
+        data.locked == true &&
+        data.pairedAt is timestamp &&
+        data.pairedAt == request.time &&
+        isValidInviteCode(data.inviteCodeUsed);
+    }
+
+    function isValidUser(uid, data) {
+      let keys = ['uid', 'displayName', 'role', 'character', 'coupleId', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        data.uid == uid &&
+        isValidString(data.displayName, 1, 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (
+          (data.role == null && data.character == null && data.coupleId == null) ||
+          (data.role == 'bubu' && data.character == 'white' && isValidCoupleId(data.coupleId)) ||
+          (data.role == 'dudu' && data.character == 'brown' && isValidCoupleId(data.coupleId))
+        );
+    }
+
+    function isValidDevice(deviceId, data) {
+      let allowed = ['deviceId', 'fcmToken', 'platform', 'userAgent', 'enabled', 'createdAt', 'updatedAt'];
+      let required = ['deviceId', 'fcmToken', 'platform', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidString(deviceId, 1, 128) &&
+        data.deviceId == deviceId &&
+        isValidString(data.fcmToken, 1, 4096) &&
+        data.platform in ['web', 'ios', 'android', 'pwa'] &&
+        isValidOptionalString(data, 'userAgent', 0, 300) &&
+        (!('enabled' in data) || data.enabled is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvite(code, data) {
+      let keys = ['code', 'coupleId', 'createdByUid', 'status', 'expiresAt', 'createdAt', 'usedAt', 'usedByUid'];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        isValidInviteCode(code) &&
+        data.code == code &&
+        isValidCoupleId(data.coupleId) &&
+        isValidString(data.createdByUid, 1, 128) &&
+        data.status in ['active', 'used', 'revoked'] &&
+        data.expiresAt is timestamp &&
+        data.createdAt is timestamp &&
+        (
+          (data.status == 'active' && data.usedAt == null && data.usedByUid == null) ||
+          (data.status == 'revoked' && data.usedAt == null && data.usedByUid == null) ||
+          (data.status == 'used' && data.usedAt is timestamp && isValidString(data.usedByUid, 1, 128))
+        );
+    }
+
+    function isValidCoupleCreate(coupleId, data) {
+      let keys = ['coupleId', 'bubuUid', 'duduUid', 'status', 'createdAt'];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        isValidCoupleId(coupleId) &&
+        data.coupleId == coupleId &&
+        data.bubuUid == request.auth.uid &&
+        data.duduUid == null &&
+        data.status == 'pending' &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidCoupleUpdate(coupleId, data) {
+      let keys = ['coupleId', 'bubuUid', 'duduUid', 'status', 'createdAt', 'pairedAt'];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        data.coupleId == coupleId &&
+        data.coupleId == resource.data.coupleId &&
+        data.bubuUid == resource.data.bubuUid &&
+        data.createdAt == resource.data.createdAt &&
+        data.duduUid == request.auth.uid &&
+        data.duduUid != resource.data.bubuUid &&
+        data.status == 'paired' &&
+        data.pairedAt is timestamp &&
+        data.pairedAt == request.time;
+    }
+
+    function isValidActivity(coupleId, activityId, data) {
+      let keys = [
+        'activityId', 'coupleId', 'userId', 'type', 'mealType', 'quantityMl',
+        'description', 'customMealLabel', 'photoUrl', 'photoData',
+        'dateIST', 'occurredAt', 'clientCreatedAt', 'createdAt', 'updatedAt',
+        'status', 'isRetrospective', 'editCount', 'source',
+        'lastCorrectedAt', 'correctionNote'
+      ];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        isValidString(activityId, 1, 128) &&
+        data.activityId == activityId &&
+        data.coupleId == coupleId &&
+        isValidString(data.userId, 1, 128) &&
+        data.type in ['food', 'water'] &&
+        (
+          (data.type == 'food' && isValidString(data.mealType, 1, 40) && data.quantityMl == null) ||
+          (data.type == 'water' && data.mealType == null && isNumberInRange(data.quantityMl, 1, 3000))
+        ) &&
+        isValidString(data.description, 0, 500) &&
+        isValidNullableString(data.customMealLabel, 0, 60) &&
+        isValidPhotoUrl(data.photoUrl) &&
+        isValidPhotoData(data.photoData) &&
+        isValidDateIST(data.dateIST) &&
+        isValidString(data.occurredAt, 10, 40) &&
+        isValidString(data.clientCreatedAt, 10, 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.status in ['active', 'deleted'] &&
+        data.isRetrospective is bool &&
+        data.editCount is int &&
+        data.editCount >= 0 &&
+        data.source in ['online', 'offline_sync'] &&
+        (data.lastCorrectedAt == null || data.lastCorrectedAt is timestamp) &&
+        isValidNullableString(data.correctionNote, 0, 300);
+    }
+
+    function isValidDailySummary(coupleId, dateId, data) {
+      let allowed = [
+        'dateIST', 'coupleId', 'foodCount', 'waterCount', 'waterTotalMl',
+        'completedMeals', 'dailyWaterGoalMl', 'goalMet', 'updatedAt'
+      ];
+      let required = [
+        'dateIST', 'foodCount', 'waterCount', 'waterTotalMl',
+        'completedMeals', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidDateIST(dateId) &&
+        data.dateIST == dateId &&
+        (!('coupleId' in data) || data.coupleId == coupleId) &&
+        data.foodCount is int && data.foodCount >= 0 && data.foodCount <= 1000 &&
+        data.waterCount is int && data.waterCount >= 0 && data.waterCount <= 1000 &&
+        isNumberInRange(data.waterTotalMl, 0, 50000) &&
+        data.completedMeals is list &&
+        data.completedMeals.size() <= 50 &&
+        (
+          data.completedMeals.size() == 0 ||
+          isValidString(data.completedMeals[0], 1, 40)
+        ) &&
+        (!('dailyWaterGoalMl' in data) || isNumberInRange(data.dailyWaterGoalMl, 250, 10000)) &&
+        (!('goalMet' in data) || data.goalMet is bool) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(coupleId, logId, data) {
+      let allowed = ['logId', 'coupleId', 'activityId', 'actorUid', 'action', 'note', 'changes', 'createdAt'];
+      let required = ['logId', 'coupleId', 'activityId', 'actorUid', 'action', 'note', 'createdAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidString(logId, 1, 128) &&
+        data.logId == logId &&
+        data.coupleId == coupleId &&
+        isValidString(data.activityId, 1, 128) &&
+        data.actorUid == request.auth.uid &&
+        data.action in ['create', 'edit', 'delete', 'restore'] &&
+        isValidNullableString(data.note, 0, 300) &&
+        (!('changes' in data) || data.changes == null || (data.changes is map && data.changes.size() <= 20)) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidMessage(coupleId, messageId, data) {
+      let keys = [
+        'messageId', 'coupleId', 'senderUid', 'senderRole', 'receiverUid',
+        'message', 'kind', 'readAt', 'clientCreatedAt', 'createdAt'
+      ];
+      return hasOnlyAllowedFields(data, keys) &&
+        hasRequiredFields(data, keys) &&
+        isValidString(messageId, 1, 128) &&
+        data.messageId == messageId &&
+        data.coupleId == coupleId &&
+        isValidString(data.senderUid, 1, 128) &&
+        data.senderRole in ['bubu', 'dudu'] &&
+        isValidString(data.receiverUid, 1, 128) &&
+        data.senderUid != data.receiverUid &&
+        isValidString(data.message, 1, 500) &&
+        data.kind in ['text', 'heart', 'preset'] &&
+        (data.readAt == null || data.readAt is timestamp) &&
+        isValidString(data.clientCreatedAt, 10, 40) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidBubuPreferences(data) {
+      let allowed = [
+        'defaultGlassSizeMl', 'dailyWaterGoalMl', 'mealSchedule',
+        'waterPresetsMl', 'theme', 'remindersEnabled',
+        'quietHoursStart', 'quietHoursEnd', 'updatedAt'
+      ];
+      let required = [
+        'defaultGlassSizeMl', 'dailyWaterGoalMl', 'mealSchedule',
+        'waterPresetsMl', 'theme', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isNumberInRange(data.defaultGlassSizeMl, 50, 1500) &&
+        isNumberInRange(data.dailyWaterGoalMl, 250, 10000) &&
+        data.mealSchedule is list && data.mealSchedule.size() <= 20 &&
+        data.waterPresetsMl is list && data.waterPresetsMl.size() <= 10 &&
+        (
+          data.waterPresetsMl.size() == 0 ||
+          isNumberInRange(data.waterPresetsMl[0], 1, 3000)
+        ) &&
+        isValidTheme(data.theme) &&
+        (!('remindersEnabled' in data) || data.remindersEnabled is bool) &&
+        isValidOptionalString(data, 'quietHoursStart', 4, 8) &&
+        isValidOptionalString(data, 'quietHoursEnd', 4, 8) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidDuduPreferences(data) {
+      let allowed = ['theme', 'notificationsEnabled', 'nudgePresets', 'updatedAt'];
+      let required = ['updatedAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        (!('theme' in data) || isValidTheme(data.theme)) &&
+        (!('notificationsEnabled' in data) || data.notificationsEnabled is bool) &&
+        (!('nudgePresets' in data) || (data.nudgePresets is list && data.nudgePresets.size() <= 10)) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // 1. appConfig/pairing — Global Single-Couple Lock
+    // ===============================================================
+    match /appConfig/pairing {
+      // Any authenticated user may fetch the singleton doc to check lock status.
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      // Initial atomic setup by Bubu: creates pairing + couple + user doc together.
+      allow create: if isAuthenticated() &&
+        !exists(pairingPath()) &&
+        isValidPairingCreate(request.resource.data) &&
+        coupleDataAfter(request.resource.data.coupleId).coupleId == request.resource.data.coupleId &&
+        coupleDataAfter(request.resource.data.coupleId).bubuUid == request.auth.uid &&
+        coupleDataAfter(request.resource.data.coupleId).duduUid == null &&
+        coupleDataAfter(request.resource.data.coupleId).status == 'pending' &&
+        userDataAfter(request.auth.uid).role == 'bubu' &&
+        userDataAfter(request.auth.uid).character == 'white' &&
+        userDataAfter(request.auth.uid).coupleId == request.resource.data.coupleId;
+
+      // Atomic pairing lock by Dudu: requires consuming a valid active, unexpired
+      // invitation created by Bubu for this exact couple, and updating couple + user docs.
+      allow update: if isAuthenticated() &&
+        resource.data.locked == false &&
+        resource.data.duduUid == null &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['duduUid', 'locked', 'pairedAt', 'inviteCodeUsed']) &&
+        isValidPairingUpdate(request.resource.data) &&
+        exists(invitePath(request.resource.data.inviteCodeUsed)) &&
+        get(invitePath(request.resource.data.inviteCodeUsed)).data.status == 'active' &&
+        get(invitePath(request.resource.data.inviteCodeUsed)).data.expiresAt > request.time &&
+        get(invitePath(request.resource.data.inviteCodeUsed)).data.coupleId == resource.data.coupleId &&
+        get(invitePath(request.resource.data.inviteCodeUsed)).data.createdByUid == resource.data.bubuUid &&
+        getAfter(invitePath(request.resource.data.inviteCodeUsed)).data.status == 'used' &&
+        getAfter(invitePath(request.resource.data.inviteCodeUsed)).data.usedByUid == request.auth.uid &&
+        getAfter(invitePath(request.resource.data.inviteCodeUsed)).data.usedAt == request.time &&
+        coupleDataAfter(resource.data.coupleId).duduUid == request.auth.uid &&
+        coupleDataAfter(resource.data.coupleId).status == 'paired' &&
+        coupleDataAfter(resource.data.coupleId).pairedAt == request.time &&
+        userDataAfter(request.auth.uid).role == 'dudu' &&
+        userDataAfter(request.auth.uid).character == 'brown' &&
+        userDataAfter(request.auth.uid).coupleId == resource.data.coupleId;
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 2. users/{uid} & users/{uid}/devices/{deviceId}
+    // ===============================================================
+    match /users/{uid} {
+      // Only the user themselves or their locked partner may read. Never enumerable.
+      allow get: if isOwner(uid) || isPairedPartnerOf(uid);
+      allow list: if false;
+
+      // User can only create their own profile. Roles 'bubu'/'dudu' require atomic pairing match.
+      allow create: if isOwner(uid) &&
+        uidUnchanged() &&
+        isValidUser(uid, request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        (
+          request.resource.data.role == null ||
+          matchesPairingAfterForRole(request.resource.data)
+        );
+
+      // Once role is assigned (non-null), role/character/coupleId are permanently immutable.
+      allow update: if isOwner(uid) &&
+        uidNotModified() &&
+        isValidUser(uid, request.resource.data) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        request.resource.data.updatedAt == request.time &&
+        (
+          (
+            resource.data.role != null &&
+            areImmutableFieldsUnchanged(['role', 'character', 'coupleId'])
+          ) || (
+            resource.data.role == null &&
+            (
+              request.resource.data.role == null ||
+              matchesPairingAfterForRole(request.resource.data)
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      // Optional FCM push token registrations (strictly owner-only & paired).
+      match /devices/{deviceId} {
+        allow read: if isOwner(uid) && isAnyPairedUser();
+        allow create: if isOwner(uid) &&
+          isAnyPairedUser() &&
+          isValidDevice(deviceId, request.resource.data) &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(uid) &&
+          isAnyPairedUser() &&
+          isValidDevice(deviceId, request.resource.data) &&
+          areImmutableFieldsUnchanged(['deviceId', 'createdAt']) &&
+          request.resource.data.updatedAt == request.time;
+        allow delete: if isOwner(uid) && isAnyPairedUser();
+      }
+    }
+
+    // ===============================================================
+    // 3. invitations/{code} — Single-Use Random Invite Codes
+    // ===============================================================
+    match /invitations/{code} {
+      // Exact unguessable code lookup allowed for signed-in users; listing is Bubu-only.
+      allow get: if isAuthenticated();
+      allow list: if isProjectBubu();
+
+      // Only Bubu may issue invites while the couple is still pending.
+      allow create: if isValidInvite(code, request.resource.data) &&
+        isBubu(request.resource.data.coupleId) &&
+        coupleData(request.resource.data.coupleId).duduUid == null &&
+        coupleData(request.resource.data.coupleId).status == 'pending' &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.status == 'active' &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.expiresAt > request.time &&
+        request.resource.data.expiresAt <= request.time + duration.value(30, 'd') &&
+        request.resource.data.usedAt == null &&
+        request.resource.data.usedByUid == null;
+
+      // Either Bubu revokes an active invite, or Dudu consumes it atomically during pairing.
+      allow update: if isValidInvite(code, request.resource.data) &&
+        areImmutableFieldsUnchanged(['code', 'coupleId', 'createdByUid', 'expiresAt', 'createdAt']) &&
+        resource.data.status == 'active' &&
+        (
+          (
+            isBubu(resource.data.coupleId) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+            request.resource.data.status == 'revoked'
+          ) || (
+            isAuthenticated() &&
+            resource.data.expiresAt > request.time &&
+            request.auth.uid != resource.data.createdByUid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'usedAt', 'usedByUid']) &&
+            request.resource.data.status == 'used' &&
+            request.resource.data.usedAt == request.time &&
+            request.resource.data.usedByUid == request.auth.uid &&
+            pairingDataAfter().duduUid == request.auth.uid &&
+            pairingDataAfter().locked == true &&
+            pairingDataAfter().coupleId == resource.data.coupleId &&
+            pairingDataAfter().inviteCodeUsed == code &&
+            coupleDataAfter(resource.data.coupleId).duduUid == request.auth.uid &&
+            coupleDataAfter(resource.data.coupleId).status == 'paired'
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 4. couples/{coupleId} & Subcollections
+    // ===============================================================
+    match /couples/{coupleId} {
+      allow get: if isAuthenticated() && (
+        isCoupleMember(coupleId) ||
+        resource.data.bubuUid == request.auth.uid ||
+        resource.data.duduUid == request.auth.uid
+      );
+      allow list: if false;
+
+      // Created atomically with appConfig/pairing and Bubu's user doc.
+      allow create: if isAuthenticated() &&
+        !exists(pairingPath()) &&
+        isValidCoupleCreate(coupleId, request.resource.data) &&
+        pairingDataAfter().bubuUid == request.auth.uid &&
+        pairingDataAfter().coupleId == coupleId &&
+        pairingDataAfter().duduUid == null &&
+        pairingDataAfter().locked == false;
+
+      // Updated strictly during Dudu's atomic pairing transaction.
+      // Invite validity is enforced atomically by appConfig/pairing update.
+      allow update: if isAuthenticated() &&
+        resource.data.status == 'pending' &&
+        resource.data.duduUid == null &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['duduUid', 'status', 'pairedAt']) &&
+        isValidCoupleUpdate(coupleId, request.resource.data) &&
+        pairingDataAfter().locked == true &&
+        pairingDataAfter().duduUid == request.auth.uid &&
+        pairingDataAfter().coupleId == coupleId &&
+        pairingDataAfter().bubuUid == resource.data.bubuUid &&
+        pairingDataAfter().pairedAt == request.time;
+
+      allow delete: if false;
+
+      // -------------------------------------------------------------
+      // 5. couples/{coupleId}/activities/{activityId}
+      //    Bubu: full create + validated edit/soft-delete.
+      //    Dudu: read-only. Hard deletes forbidden for auditability.
+      // -------------------------------------------------------------
+      match /activities/{activityId} {
+        allow read: if isCoupleMember(coupleId);
+
+        allow create: if isBubu(coupleId) &&
+          isValidActivity(coupleId, activityId, request.resource.data) &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.status == 'active' &&
+          request.resource.data.editCount == 0 &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.lastCorrectedAt == null &&
+          request.resource.data.correctionNote == null;
+
+        allow update: if isBubu(coupleId) &&
+          isValidActivity(coupleId, activityId, request.resource.data) &&
+          areImmutableFieldsUnchanged([
+            'activityId', 'coupleId', 'userId', 'type',
+            'createdAt', 'clientCreatedAt', 'source'
+          ]) &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.editCount >= resource.data.editCount &&
+          request.resource.data.editCount <= resource.data.editCount + 1 &&
+          (
+            request.resource.data.lastCorrectedAt == null ||
+            request.resource.data.lastCorrectedAt == resource.data.lastCorrectedAt ||
+            request.resource.data.lastCorrectedAt == request.time
+          );
+
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------
+      // 6. couples/{coupleId}/dailySummaries/{dateId}
+      // -------------------------------------------------------------
+      match /dailySummaries/{dateId} {
+        allow read: if isCoupleMember(coupleId);
+
+        allow create, update: if isBubu(coupleId) &&
+          isValidDailySummary(coupleId, dateId, request.resource.data);
+
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------
+      // 7. couples/{coupleId}/auditLogs/{logId} — Immutable Trail
+      // -------------------------------------------------------------
+      match /auditLogs/{logId} {
+        allow read: if isCoupleMember(coupleId);
+
+        allow create: if isBubu(coupleId) &&
+          isValidAuditLog(coupleId, logId, request.resource.data);
+
+        allow update, delete: if false;
+      }
+
+      // -------------------------------------------------------------
+      // 8. couples/{coupleId}/messages/{messageId} — Partner Notes
+      // -------------------------------------------------------------
+      match /messages/{messageId} {
+        allow read: if isCoupleMember(coupleId);
+
+        allow create: if isCoupleMember(coupleId) &&
+          isCouplePaired(coupleId) &&
+          isValidMessage(coupleId, messageId, request.resource.data) &&
+          request.resource.data.senderUid == request.auth.uid &&
+          request.resource.data.readAt == null &&
+          request.resource.data.createdAt == request.time &&
+          (
+            (
+              isBubu(coupleId) &&
+              request.resource.data.senderRole == 'bubu' &&
+              request.resource.data.receiverUid == pairingData().duduUid
+            ) || (
+              isDudu(coupleId) &&
+              request.resource.data.senderRole == 'dudu' &&
+              request.resource.data.receiverUid == pairingData().bubuUid
+            )
+          );
+
+        // Only the receiver can mark an unread message as read (one-shot).
+        allow update: if isCoupleMember(coupleId) &&
+          isValidMessage(coupleId, messageId, request.resource.data) &&
+          resource.data.receiverUid == request.auth.uid &&
+          resource.data.readAt == null &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readAt']) &&
+          request.resource.data.readAt == request.time;
+
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------
+      // 9. couples/{coupleId}/settings/{settingId}
+      // -------------------------------------------------------------
+      match /settings/{settingId} {
+        allow read: if isCoupleMember(coupleId);
+
+        allow create, update: if (
+          settingId == 'preferences' &&
+          isBubu(coupleId) &&
+          isValidBubuPreferences(request.resource.data)
+        ) || (
+          settingId == 'duduPreferences' &&
+          isDudu(coupleId) &&
+          isValidDuduPreferences(request.resource.data)
+        );
+
+        allow delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // 10. Default Catch-All Deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
